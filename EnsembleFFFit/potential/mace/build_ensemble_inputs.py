@@ -45,13 +45,27 @@ def get_label_combos(labels, always_include=()):
 
 def get_weight_grid(energy_range=(1.0, 100.0), energy_num=3,
                      force_range=(1.0, 100.0), force_num=3,
-                     stress_range=(1.0, 100.0), stress_num=1):
+                     stress_range=(1.0, 100.0), stress_num=1,
+                     valid_fraction_range=None, valid_fraction_num=1):
     """
     Cartesian product of linspace'd energy/force/stress weight ranges, e.g.
     the default (3, 3, 1) gives 9 combinations -- the same three-axis
     parametrization the old combine_xyzs.py used (there hardcoded), now with
     each axis's range/count exposed as a handle rather than fixed in place.
     Returns a list of {'energy_weight':..., 'forces_weight':..., 'stress_weight':...} dicts.
+
+    valid_fraction_range/valid_fraction_num is an optional 4th axis (added
+    for J.2 round 2's "different train/test splits, to reduce the training
+    data seen" request, 2026-12-07) -- when valid_fraction_range is given,
+    each returned dict also carries a 'valid_fraction' key, crossed into the
+    same product; mace's own config.yml already has a top-level
+    valid_fraction key (DEFAULT_BASE_CONFIG, carves off that fraction of
+    train_file for internal validation instead of training), so no other
+    code needs to change for this to take effect -- write_mace_config's
+    `config.update(weight_combo)` already merges whatever keys a weight_combo
+    dict happens to carry. Omitting valid_fraction_range (the default)
+    reproduces the exact old 3-key dict shape, so every existing caller's
+    behavior is unchanged.
     """
     def _linspace(lo, hi, n):
         if n == 1:
@@ -63,9 +77,16 @@ def get_weight_grid(energy_range=(1.0, 100.0), energy_num=3,
     force_weights = _linspace(*force_range, force_num)
     stress_weights = _linspace(*stress_range, stress_num)
 
+    if valid_fraction_range is None:
+        return [
+            {"energy_weight": e, "forces_weight": f, "stress_weight": s}
+            for e, f, s in itertools.product(energy_weights, force_weights, stress_weights)
+        ]
+
+    valid_fractions = _linspace(*valid_fraction_range, valid_fraction_num)
     return [
-        {"energy_weight": e, "forces_weight": f, "stress_weight": s}
-        for e, f, s in itertools.product(energy_weights, force_weights, stress_weights)
+        {"energy_weight": e, "forces_weight": f, "stress_weight": s, "valid_fraction": vf}
+        for e, f, s, vf in itertools.product(energy_weights, force_weights, stress_weights, valid_fractions)
     ]
 
 

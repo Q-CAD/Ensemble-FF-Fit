@@ -466,6 +466,42 @@ def get_pooled_force_rmse(ff_dct, reference_dct, reference_label="DFT"):
     return out
 
 
+def get_pooled_stress_rmse(ff_dct, reference_dct, reference_label="DFT"):
+    """
+    Stress-component-pooled RMSE, same convention as get_pooled_force_rmse
+    above but over the 6 Voigt stress components instead of fx/fy/fz --
+    added for MACE candidates, whose loss function weights stress
+    alongside energy/forces (unlike this project's existing ReaxFF/ACE
+    callers, which never trained against stress). Expects both dicts'
+    innermost props to carry a 'stress' key: a length-6 Voigt array
+    (eV/Angstrom^3), the same convention write_training_xyz/
+    write_training_xyz_from_vasprun write via ASE's stress utilities.
+    Structures missing a 'stress' key on either side (ff or reference)
+    are skipped, not treated as an error -- NSW=0 single points always
+    carry a VASP-computed stress tensor in this project, but a caller
+    evaluating against a non-DFT or partially-populated tree may not.
+    Returns {label: rmse_stress_pooled}, or omits a label entirely if
+    none of its structures had a stress value on both sides.
+    """
+    assert_comparable_dicts(ff_dct, reference_dct, reference_label)
+    ref_root = reference_dct[reference_label]
+
+    out = {}
+    for label, md_dct in ff_dct.items():
+        components = []
+        for md_name, image_dct in md_dct.items():
+            for image, props in image_dct.items():
+                ref_props = ref_root[md_name][image]
+                if 'stress' not in props or 'stress' not in ref_props:
+                    continue
+                components.append(np.asarray(ref_props['stress']) - np.asarray(props['stress']))
+        if not components:
+            continue
+        components = np.concatenate([c.reshape(-1) for c in components])
+        out[label] = float(np.sqrt(np.mean(components ** 2)))
+    return out
+
+
 def get_ff_deviations(
     ff_dct,
     reference_dct,
