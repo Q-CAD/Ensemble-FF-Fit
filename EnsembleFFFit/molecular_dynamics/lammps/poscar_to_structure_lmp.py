@@ -79,12 +79,30 @@ def structure_to_lmp(structure, output_path, atom_style='charge'):
     Returns the ordered list of element symbols (atom-type 1, 2, 3, ...)
     so callers can cross-check against
     EnsembleFFFit.molecular_dynamics.helpers.get_elements(output_path) if
-    needed -- both derive the same ordering (sorted by atomic number) from
-    the same structure, so they should always agree.
+    needed -- both derive the same ordering from the same structure, so
+    they should always agree.
+
+    CORRECTED, 2026-10-29 (a downstream caller hardcoded "atomic number"
+    here and got real atom-type assignments backwards): the `ff_elements`
+    ordering computed below is NOT what ends up in the output file --
+    LammpsData.from_structure discards the order of its own `ff_elements`
+    argument and re-sorts via `sorted(Element(el) for el in set(symbols))`,
+    which orders by pymatgen's own Element comparison (ALPHABETICAL by
+    symbol -- e.g. `sorted([Element("Se"), Element("Bi")])` -> [Bi, Se] --
+    NOT atomic number, under which Se (Z=34) would sort before Bi (Z=83)).
+    Confirmed directly against a real output file (Masses: 1=208.9804=Bi,
+    2=78.9600=Se) and against pymatgen's own source
+    (pymatgen.io.lammps.data.LammpsData.from_structure). Any caller that
+    needs to know which atom type is which element should read it back
+    from the actual output (get_elements, or this function's own return
+    value), not assume an ordering from first principles.
     """
-    # Atom-type ordering: unique elements present, sorted by atomic number --
-    # deterministic and generic, not tied to any one structure's own
-    # element-listing order in its source file.
+    # NOTE: this Z-sort is NOT what determines the final atom-type order --
+    # see the corrected docstring above. Kept only because `ff_elements` is
+    # a required LammpsData.from_structure argument (it extends the
+    # element set in case the force field needs species absent from this
+    # particular structure); the order passed here is effectively
+    # discarded.
     ff_elements = sorted(
         {str(sp) for sp in structure.composition.elements},
         key=lambda el: Element(el).Z,
