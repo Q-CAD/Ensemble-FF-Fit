@@ -21,20 +21,38 @@ def parse_list(arg):
 
 def get_elements(structure_path, styles=['full', 'charge', 'atomic']):
     """
-    Determine which elements are present in each structure.
-    Used to set the lammps pair_coefficient flags.
+    Determine which LAMMPS atom type (1, 2, ...) corresponds to which
+    element, and return them space-separated in type order. Used to set
+    the lammps pair_coefficient flags (and dump_modify's own element
+    list) -- both are positional by type index, so this order must match
+    the structure file's actual type assignment, not just list every
+    element present.
+
+    `ld.structure.elements` (pymatgen's de-duplicated element list) is
+    ordered by first appearance when scanning sites in atom-ID order --
+    NOT by type index. For a structure whose lowest-atom-ID site isn't
+    type 1 (e.g. any randomly-ordered/rattled cell, as opposed to one
+    built with atoms already grouped by species), this silently returns
+    elements in the wrong order, which then mislabels pair_coeff/dump
+    output and makes the FF apply type 1's parameters to type 2's atoms
+    and vice versa (confirmed directly: every structure in the amorphous
+    stoichiometry sweep hit this, 2026-12-14).
+
+    Fix: derive the mapping per atom type directly from (ld.atoms['type'],
+    ld.structure.species) -- these two are guaranteed to be in the same
+    per-site order (one was built from the other), so zipping them gives
+    an unambiguous type->element correspondence with no ordering
+    assumption, then join in ascending type order.
     """
     for style in styles:
         try:
             ld = LammpsData.from_file(structure_path, atom_style=style)
         except ValueError:
             continue
-        elements = ''
-        for i, element in enumerate(ld.structure.elements):
-            elements += str(element)
-            if i != len(ld.structure.elements) - 1:
-                elements += ' '
-        return elements
+        type_to_element = {}
+        for atom_type, species in zip(ld.atoms['type'].values, ld.structure.species):
+            type_to_element[int(atom_type)] = str(species)
+        return ' '.join(type_to_element[t] for t in sorted(type_to_element))
     return None
 
 
