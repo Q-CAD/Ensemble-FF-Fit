@@ -110,6 +110,16 @@ jaxreaxff = [
 ace = [
     "pyace @ git+https://github.com/ICAMS/python-ace.git",
 ]
+# ovito, needed by EnsembleFFFit.analysis.local_environment_fingerprints
+# (compute_ace_fingerprints) for Voronoi-adjacency neighbor-finding --
+# NOT as an alternative descriptor (ACE B-basis projections are the only
+# classification feature source that module exposes), just the topology
+# that feature source's own neighbor-shell smoothing and species-mapping
+# need. Pair with `ace`, e.g. `pip install -e ".[ace,local_env]"` -- the
+# local-environment classifier needs both.
+local_env = [
+    "ovito",
+]
 # torch itself is intentionally excluded here too, for the same reason as `mace`
 # above -- run install_gpu_torch.py first.
 torchsim = [
