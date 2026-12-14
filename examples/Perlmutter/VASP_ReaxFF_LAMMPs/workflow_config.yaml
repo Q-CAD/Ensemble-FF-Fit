@@ -1,0 +1,595 @@
+# Single config for run_pipeline.py. Run one stage at a time -- each is its
+# own compute allocation/apptainer invocation -- or run them all in sequence
+# in one process via --stage all:
+#
+#   python run_pipeline.py --config workflow_config.yaml --stage converge_dft_data
+#   python run_pipeline.py --config workflow_config.yaml --stage parse2fit_generation
+#   python run_pipeline.py --config workflow_config.yaml --stage sample_ft_md_structures
+#   python run_pipeline.py --config workflow_config.yaml --stage build_ff_inputs
+#   python run_pipeline.py --config workflow_config.yaml --stage fit_and_validate
+#   python run_pipeline.py --config workflow_config.yaml --stage prepare_reaxff_validation_structures
+#   python run_pipeline.py --config workflow_config.yaml --stage stage_reaxff_validation_force_fields
+#   python run_pipeline.py --config workflow_config.yaml --stage reaxff_validation_single_points
+#   python run_pipeline.py --config workflow_config.yaml --stage rank_reaxff_validation
+#   python run_pipeline.py --config workflow_config.yaml --stage stage_ft_md_force_fields
+#   python run_pipeline.py --config workflow_config.yaml --stage finite_temperature_md_batch
+#   python run_pipeline.py --config workflow_config.yaml --stage check_coordination_stability
+#   python run_pipeline.py --config workflow_config.yaml --stage select_next_generation_force_field
+#   python run_pipeline.py --config workflow_config.yaml --stage all
+#
+# An earlier UQ/active-learning loop (downselect -> uq_single_points ->
+# select_dft_candidates) has been removed entirely -- see run_pipeline.py's
+# own module docstring for why (the JAX-ReaxFF ensemble fits here weren't
+# judged reliable enough yet to drive that kind of active selection).
+
+# generation_number: which fitting generation THIS config's stages operate
+# on -- every per-generation FF/MD default path below (run_pipeline.py's
+# _gen_default helper) is generation_{this}/... . Every explicit path
+# below already matches generation_number: 0; bump both together (the
+# explicit paths always override the default, so changing this key alone
+# does nothing) when moving to the next generation -- a fresh config that
+# OMITS those path keys gets the generation-separated layout for free.
+# select_next_generation_force_field (bottom of this file) is what
+# produces generation_1's own starting seed once this generation's fits
+# are ranked and coordination-checked.
+generation_number: 0
+
+# Stage: converge_dft_data. Submits one VASP chore per (structure, vasp_yaml)
+# pair under `directory`, sized per-job from its own computed
+# allocated_nodes (via vasp_resource_estimator's atoms-per-node heuristic,
+# NOT RMG's processor-grid search). dft_task/vasp_yaml_name are this DFT
+# backend's own driver/recipe -- see run_pipeline.py's module docstring for
+# why this stays VASP-specific rather than a generic abstraction.
+# vdW_single_point.yml now points at vasp/6.4.2-gpu (confirmed faster than
+# the CPU build), sized as one MPI rank per GPU: each job gets nodes x
+# ranks_per_node ranks, where nodes is the recipe's `nodes` pin, else
+# ceil(n_atoms / atoms_per_node), capped at max_nodes_per_job (4 = NERSC's
+# recommended VASP maximum). Replaces the old max_tasks_per_job=4 cap
+# (2026-10; this sizing was confirmed on 1- and 2-node jobs in
+# examples/Perlmutter/VASP_MACE_ASE). Core budget: Flux offers 64 x N - 1
+# cores on an N-node allocation (one stays with the broker), so 4 ranks x
+# 16 cores fill a node -- fine while a job leaves at least one node of the
+# allocation free (this file's launch_multi_node.slurm requests 4), but a
+# job spanning EVERY node (e.g. on a 1-node allocation) needs
+# cores_per_task: 15.
+converge_dft_data:
+  directory: DFT
+  dft_task: DFT/vasp_dft.py
+  structure_filename: POSCAR
+  vasp_yaml_name: vdW_single_point.yml
+  entry_point: run_vasp_calculation
+  check_files: [dft_recipe]
+  finished_file: properties.json
+  cores_per_task: 16
+  gpus_per_task: 1
+  ranks_per_node: 4
+  atoms_per_node: 100
+  max_nodes_per_job: 4
+
+# Stage: parse2fit_generation. Runs parse2fit's own input-generation step
+# in-process (ReadWriteFactory(...).get_writer().write_input_files()) --
+# see JaxReaxFF_Integration_Plan.md Stage 3c and run_pipeline.py's own
+# run_parse2fit_generation docstring for the full design. yaml_directive
+# is a separate, user-provided parse2fit YAML directive file, in
+# parse2fit's OWN format (not this file's convention) -- every directory/
+# subtract/add path inside it must already be absolute (parse2fit's own
+# readwrite.py resolves relative ones via os.path.abspath() against
+# whatever this process's cwd happens to be, which is fragile -- baked
+# absolute here instead, by design, rather than worked around).
+# reaxff_newest_kT.yml's own output_directory (FF/, already absolute)
+# governs where its runs_to_generate geo/trainset.in variant folders
+# actually land, not anything in this section.
+# reaxff_newest_kT.yml (magnitude weighting), reaxff_newest_norm.yml
+# (normal weighting), and reaxff_newest_bin.yml (binary weighting) are
+# three sibling directives sharing identical input_paths -- only the
+# energy weighting scheme and output_directory differ (each writes to
+# its own FF/generation_0/parse2fit[_norm|_bin], so all three can be run
+# and compared side by side without colliding). Defaulting to normal
+# weighting here since it's the one that performed best in an earlier
+# investigation (more top-ranked fits downstream than magnitude or binary
+# weighting at the same parameter-sampling scheme) -- swap yaml_directive
+# (and build_ff_inputs.parse2fit_root below, to match) to compare again
+# against this dataset/blocking scheme. parse2fit YAML directives bake in
+# absolute paths by design, not templated by run_pipeline.py itself --
+# see run_parse2fit_generation's own docstring for why.
+parse2fit_generation:
+  yaml_directive: DFT/reaxff_newest_norm.yml
+
+# Stage: sample_ft_md_structures. Selects starting structures for
+# finite_temperature_md. source_root defaults to converge_dft_data.
+# directory/training_subpath when null; dest_root defaults to
+# finite_temperature_md.lammps_inputs_directory/structures_subpath when
+# null -- structures live inside lammps_inputs_directory (same convention
+# as MD_single_points/MD_uq_single_points), not in a separately tracked
+# directory. Site-specific selection logic (which structures feed FT-MD,
+# and how) is deliberately its own small stage rather than folded
+# elsewhere, so it stays easy to find and adjust.
+#
+# named_paths below picks 3 specific structures by path, for the ReaxFF
+# coordination-environment-stability check (compare FT-MD's starting vs.
+# final structure) -- a representative random spread (this stage's
+# active-learning default, via total/seed below, commented out here but
+# left as reference) doesn't make sense for that purpose, since the
+# specific structures matter, not a spread. Every named_paths entry is
+# converted to structure.lmp (LAMMPS data format), not copied as a plain
+# POSCAR -- required by finite_temperature_md_batch.structure being
+# structure.lmp, not POSCAR (see run_pipeline.py's
+# _copy_starting_structures docstring for why plain POSCAR was never
+# actually correct here, just never previously exercised).
+#
+# dest_root points at the coordination_check tree (NOT uq/lammps_inputs --
+# that one-model smoke test is left as-is, disabled, under
+# finite_temperature_md below). supercell_kwargs (confirmed 2026-09,
+# user's own explicit requirement) is applied to each named structure
+# BEFORE structure.lmp is written, via pymatgen's
+# CubicSupercellTransformation -- the bare DFT unit cells here are small
+# enough (Bi2Se3's own primitive/hexagonal cells) that NPT thermalization
+# could artificially freeze coordination-relevant motion without a
+# reasonably-sized, regular supercell first. min_atoms/min_length are a
+# starting point, not tuned against real runs yet -- adjust if the
+# resulting supercells turn out too small (motion still frozen) or too
+# large (MD needlessly expensive) once the first real FT-MD batch runs.
+sample_ft_md_structures:
+  source_root: DFT/training
+  training_subpath: training
+  dest_root: MD/finite_temperature/coordination_check/lammps_inputs/structures
+  structure_filename: POSCAR
+  supercell_kwargs:
+    min_atoms: 100
+    min_length: 12.0
+  named_paths:
+    - /pscratch/sd/r/rym/MatEnsemble/Ensemble-FF-Fit/examples/Perlmutter/VASP_ReaxFF_LAMMPs/DFT/training/mp_bulk/bulk_sp/Bi-Se/Bi2Se3/mp-23164/volume_1
+    - /pscratch/sd/r/rym/MatEnsemble/Ensemble-FF-Fit/examples/Perlmutter/VASP_ReaxFF_LAMMPs/DFT/training/mp_bulk/bulk_sp/Bi-Se/Bi2Se3/mp-541837/volume_1
+    - /pscratch/sd/r/rym/MatEnsemble/Ensemble-FF-Fit/examples/Perlmutter/VASP_ReaxFF_LAMMPs/DFT/training/mp_bulk/bulk_sp/Bi-Se/Bi4Se3/mp-27607/volume_1
+  # total: 20
+  # seed: 0
+
+# Stage: build_ff_inputs -- JAX-ReaxFF. Cross-products every parse2fit_
+# generation-produced geo/trainset.in variant under parse2fit_root (one per
+# reaxff_run_<i>/ folder) against every blocking_scheme label below (a full
+# cross product, not a 1:1 pairing -- see JaxReaxFF_Integration_Plan.md's
+# sign-off on this), writing reaxff_inputs_dir/<run>_<label>/{geo,
+# trainset.in, params, METADATA} for each combination -- see
+# FF/build_reaxff_ensemble_inputs.py's own docstring for the full design
+# (params-file "blocking scheme": which parameter groups are active/
+# trainable per ensemble member). reaxff_inputs_dir defaults to
+# fine_tuning.inputs_directory when null, so there's one place (not two) to
+# point at where fitting reads from.
+#
+# `ffield` here is used ONLY to read current parameter values for bound-
+# widening (see build_reaxff_ensemble_inputs.py's own docstring for why an
+# activated parameter's bounds need to include its actual starting value,
+# and why the catalog's "n/a" placeholder is never safe to leave on an
+# active line) -- it's never copied anywhere by this stage; the ffield that
+# actually gets fitted is handled separately, via fine_tuning.run_directory.
+# Omit this key to skip bound-widening entirely (catalog bounds used as-is,
+# except "n/a" is still replaced with a wide numeric placeholder --
+# unconditionally required, not optional, since an active "n/a" bound
+# crashes JAX-ReaxFF's own params-file reader regardless of whether a
+# force field was given to widen against).
+#
+# blocking_scheme below is keyed on ReaxFF's own leading section-number
+# convention, confirmed (2026-09-09) by reading the full catalog file --
+# 1=General, 2=Atom, 3=Bond, 4=Off-diagonal, 5=Angular, 6=Dihedral --
+# rather than matching each line's own (inconsistently-named, and for
+# Dihedral entirely absent) `!`-comment text. Every line whose section is
+# in a given label's list is trainable in that ensemble member; every
+# other line is frozen. This is a STARTING SET, not the final word on
+# which combination makes sense scientifically -- General (1) is left out
+# of every label below per direct guidance (most fittings shouldn't touch
+# it; the MACE-shallow-layers analogy is Bond/Angular/Dihedral being the
+# more task-specific "layers" worth training, General being the frozen,
+# broadly-shared foundation) -- add a label including 1 if a given fit
+# genuinely needs it.
+build_ff_inputs:
+  catalog_params: FF/params_template/params
+  # Generation 0's own starting seed: 1_10199, an already-validated
+  # reference potential (see FF/generation_0/1_10199/ffield) -- not the
+  # bare, unfitted catalog seed some earlier investigations started from.
+  # parse2fit_root matches whichever DFT/reaxff_newest_*.yml is active
+  # above (parse2fit_generation.yaml_directive) -- its own output_directory
+  # decides this path, not anything here; keep the two in sync by hand if
+  # you switch schemes (reaxff_newest_kT.yml -> FF/generation_0/parse2fit,
+  # reaxff_newest_norm.yml -> .../parse2fit_norm, reaxff_newest_bin.yml ->
+  # .../parse2fit_bin -- see each yml's own generation_parameters.
+  # output_directory).
+  parse2fit_root: FF/generation_0/parse2fit_norm
+  ffield: FF/generation_0/1_10199/ffield
+  reaxff_inputs_dir: FF/generation_0/reaxff_inputs
+  # Restrict to 2 of the 25 parse2fit seeds -- increase this yourself if
+  # you want more ensemble diversity.
+  parse2fit_seed_runs: [reaxff_run_0, reaxff_run_1]
+  # How far (as a fraction of the catalog's own [low, high] bound width) a
+  # parameter's bounds get widened when the seed force field's actual
+  # current value sits at or outside them -- see build_reaxff_ensemble_
+  # inputs.write_params_variant's own docstring. Optional -- defaults to
+  # 0.01 (1%) if omitted; 0.10 shown here since a narrow margin isn't
+  # needed to keep the search space small by hand once parameter-subset
+  # selection is automated (sampled_blocking/select_next_generation_
+  # force_field, both already in use below).
+  margin_fraction: 0.10
+  # Bond/Off-diagonal/Angular, each independently sampled (own pool, own
+  # label_prefix -- a single fit's unblocked parameters stay within ONE
+  # section, not mixed, so performance differences stay attributable to a
+  # specific parameter class) and capped at max_params=3. An earlier,
+  # coarser version of this scheme (an entire section activated at once)
+  # let ReaxFF's angular force constants move 7-18x their starting value
+  # during fitting, severely degrading LAMMPS-reax/c agreement relative to
+  # the unfitted seed potential -- capping how many parameters move at
+  # once isolates which ones are actually safe to free (see
+  # sample_parameter_subsets' own docstring in build_reaxff_ensemble_
+  # inputs.py). Off-diagonal's catalog only has 4 real JAX-ReaxFF-mapped
+  # parameters (14 distinct subsets of size 1-3 total) -- far fewer than
+  # Bond's 24 or Angular's 30 -- so n_variants=75 there is automatically
+  # reduced to an exhaustive enumeration of all 14 instead of a sample
+  # padded with duplicates.
+  sampled_blocking:
+    - section: 3
+      n_variants: 75
+      min_params: 1
+      max_params: 3
+      stratify: true
+      seed: 42
+      label_prefix: bond_section3_sample
+    - section: 4
+      n_variants: 75
+      min_params: 1
+      max_params: 3
+      stratify: true
+      seed: 42
+      label_prefix: offdiag_section4_sample
+    - section: 5
+      n_variants: 75
+      min_params: 1
+      max_params: 3
+      stratify: true
+      seed: 42
+      label_prefix: angular_section5_sample
+
+# Stage: fit_and_validate. Covers this section plus validation_mirroring,
+# copy_force_fields, MD_single_points, and finite_temperature_md below (all
+# five are read by the one run_fit_and_validate call) -- JAX-ReaxFF
+# ensemble fitting, its reactive per-variant validation single points, and
+# the flat, upfront finite-temperature MD batch, all in one Pipeline/
+# submission.
+# Stage 2 test (JaxReaxFF_Integration_Plan.md): fine_tuning alone, no
+# copy_force_fields/MD_single_points -- run_fit_and_validate treats those
+# two as optional (together) specifically so a fit-only test run like this
+# one doesn't also need validation structures staged. `check_files: [init_FF]`
+# does NOT mean "search for a file literally named init_FF" (a prior version
+# of this comment said so, which was misleading) -- check_files names which
+# of the options keys below (init_FF, whose *value* is 'ffield') get
+# searched for under run_directory; init_FF's value is what
+# FFMatEnsemble._make_proximity_combinations actually searches for.
+# run_directory points directly at the one seed ffield's own directory
+# (generation_0/1_10199, where the staged ffield actually lives), not a
+# broader ancestor -- an unrelated second ffield anywhere under a shared
+# ancestor risks unwanted extra re-fits. Fitted output lands at
+# generation_0/1_10199/<label>/new_FF_<unique_id>_<loss_str> (results_dir
+# is derived from the matched ffield's own directory, not from this config
+# value).
+fine_tuning:
+  run_directory: FF/generation_0/1_10199
+  inputs_directory: FF/generation_0/reaxff_inputs
+  # ff_task/entry_point name the FF-fitting driver script and its entry-point
+  # function -- same convention as converge_dft_data's dft_task/entry_point.
+  # Porting to a different FF backend means pointing ff_task at a different
+  # driver script with a matching run_<backend>_fit(overrides) entry point,
+  # not touching Ensemble-FF-Fit itself.
+  ff_task: FF/jax_reaxff_fit.py
+  entry_point: run_jax_reaxff_fit
+  # Keys deliberately match driver.py's own argparse attribute names
+  # (init_FF/params/geo/train_file), not MACE-flavored names -- see
+  # jax_reaxff_fit.py's docstring for why.
+  check_files: [init_FF]
+  init_FF: ffield
+  params: params
+  geo: geo
+  train_file: trainset.in
+  finished_file: "new_FF_*"
+  num_tasks: 1
+  cores_per_task: 1
+  gpus_per_task: 1
+
+# Mirrors completed DFT validation results (POSCAR + properties.json) into
+# MD_single_points' inputs_directory before fitting starts -- properties.json
+# here is the DFT ground truth used later for FF ranking, not an MD output.
+## validation_mirroring:
+##  source_root: DFT/validation
+##  dest_root: MD/single_points/validation/lammps_inputs/structures
+##  filenames: [POSCAR, properties.json]
+
+# target_name is what copy_and_spawn_md (run_pipeline.py) renames each
+# fitted force field to at its mirrored destination -- driver.py's own
+# source filename (new_FF_<unique_id>_<loss_str>, resolved via glob at
+# copy time, see copy_and_spawn_md) doesn't need to match this. (`pattern`
+# was present in the MACE-era config but is not actually read anywhere in
+# run_pipeline.py -- select_and_copy uses its own default -- dropped here
+# rather than carried forward as dead, misleading config.)
+## copy_force_fields:
+##  target_directory: MD/single_points/validation/force_fields
+##  target_name: ffield
+
+# No `control` key here -- lammps_reaxff_single_point.py discovers it as a
+# fixed sibling of in_file (MD/single_points/validation/lammps_inputs/control),
+# not as an MDMatEnsemble option (see that driver's docstring for why).
+## MD_single_points:
+##  inputs_directory: MD/single_points/validation/lammps_inputs
+##  check_files: [ffield]
+##  ffield: ffield
+##  in_file: null
+##  structure: POSCAR
+##  finished_file: properties.json
+##  lammps_task: lammps_reaxff_single_point.py
+##  entry_point: run_lammps_single_points
+##  num_tasks: 1
+##  cores_per_task: 1
+## gpus_per_task: 1
+
+# Stage: prepare_reaxff_validation_structures. One-time POSCAR ->
+# structure.lmp conversion for DFT/validation (hexagonal mp-541837 and
+# orthorhombic mp-23164 Bi2Se3 AIMD melting trajectories, aimd/2000K/
+# <mp-id>/single_image/<frame>) and DFT/training (everything else) --
+# needed since in.single_point's `read_data ${structure}` requires LAMMPS
+# data format, not POSCAR. Re-run only if either source tree gains new
+# converged structures (via DFT/vasprun_to_properties.py).
+prepare_reaxff_validation_structures:
+  validation_source_root: DFT/validation
+  validation_dest_root: MD/single_points/reaxff_validation/aimd/lammps_inputs/structures
+  training_source_root: DFT/training
+  training_dest_root: MD/single_points/reaxff_validation/training/lammps_inputs/structures
+  # Copied into both aimd/lammps_inputs/ and training/lammps_inputs/ (the
+  # PARENT of each *_dest_root above, not the structures/ subtree itself)
+  # -- the canonical recipe now lives directly under reaxff_validation/
+  # itself (moved 2026-09 from a separately-named sibling "validation/"
+  # folder, consolidating naming: the recipe source and everything it
+  # produces now share the same top-level name). See
+  # run_prepare_reaxff_validation_structures' own docstring for why
+  # copying these files at all is required, not optional.
+  lammps_recipe_source_dir: MD/single_points/reaxff_validation/lammps_inputs
+  lammps_recipe_files: [in.single_point, control, lammps_reaxff_single_point.py]
+
+# Stage: stage_reaxff_validation_force_fields. Copies+renames every
+# already-fitted force field (new_FF_*, excluding *.txt reports) from
+# fine_tuning.run_directory into BOTH aimd/force_fields and
+# training/force_fields below, each as <same subtree>/ffield -- two
+# separate copies (dest_roots is a list) because validation's and
+# training's LAMMPS runs each write their own properties.json back into
+# whichever run_directory they were staged in, and would silently collide
+# if both single-points batches shared one run_directory.
+reaxff_validation_force_fields:
+  source_root: FF/generation_0/1_10199
+  dest_roots:
+    - MD/generation_0/single_points/reaxff_validation/aimd/force_fields
+    - MD/generation_0/single_points/reaxff_validation/training/force_fields
+  target_name: ffield
+
+# Stage: reaxff_validation_single_points. Flat, non-reactive: every staged
+# force field x every structure.lmp, run separately for validation
+# (aimd/2000K's ~668 frames across both trajectories) and training
+# (~150 structures under DFT/training).
+#
+# parent_levels CORRECTED (2026-09, confirmed empirically against the
+# real staged trees, not guessed): an earlier value of 20 was WRONG --
+# "oversized is safe, the merge step handles it" was a bad assumption.
+# batch_by_parent's own get_parent() walks up `parent_levels` directories
+# from each structure's own run_path and groups by whatever that lands
+# on; too LARGE a value walks PAST each force field's own directory and
+# lands on a shared ancestor spanning MULTIPLE force fields, silently
+# merging everything into ONE chore instead of one per force field (this
+# actually happened: 20 collapsed 175 force fields x 668 validation
+# structures into a single 116900-structure chore, confirmed via a direct
+# test sweeping parent_levels against the real staged trees). Validation's
+# own correct range is 3-6 (7+ collapses); training's is 2-3 (4+
+# collapses, since its structures/ tree is shallower and more
+# heterogeneous across subtrees) -- 3 is the one value confirmed correct
+# for BOTH, used below. Re-derive if either structures tree's own nesting
+# changes (e.g. new DFT/training subtrees at a different depth).
+# SCALE NOTE (confirmed, not estimated): 668 validation + 150 training
+# structures, times however many fitted force fields exist under
+# fine_tuning.run_directory (175 at last count) -- with parent_levels
+# correct, this is 175 chores total (not 175x818), each running its own
+# ~818 structures sequentially inside one LAMMPS instance -- worth
+# watching wall-time on the first real run.
+reaxff_validation_single_points:
+  validation:
+    run_directory: MD/generation_0/single_points/reaxff_validation/aimd/force_fields
+    inputs_directory: MD/single_points/reaxff_validation/aimd/lammps_inputs
+    check_files: [ffield]
+    ffield: ffield
+    in_file: null
+    structure: structure.lmp
+    finished_file: properties.json
+    lammps_task: lammps_reaxff_single_point.py
+    entry_point: run_lammps_single_points
+    parent_levels: 3
+    num_tasks: 1
+    cores_per_task: 16
+    gpus_per_task: 1
+  training:
+    run_directory: MD/generation_0/single_points/reaxff_validation/training/force_fields
+    inputs_directory: MD/single_points/reaxff_validation/training/lammps_inputs
+    check_files: [ffield]
+    ffield: ffield
+    in_file: null
+    structure: structure.lmp
+    finished_file: properties.json
+    lammps_task: lammps_reaxff_single_point.py
+    entry_point: run_lammps_single_points
+    parent_levels: 3
+    num_tasks: 1
+    cores_per_task: 16
+    gpus_per_task: 1
+
+# Stage: rank_reaxff_validation. Combined ranking -- see
+# EnsembleFFFit.analysis.best_force_field.rank_force_fields_combined's own
+# docstring for the full scheme (forces on both DFT/validation and
+# DFT/training; relative energy, if training_yaml/validation_yaml below
+# are set, on both too). Everything is reported in kcal/mol (energy) /
+# kcal/mol/Angstrom (forces) -- LAMMPS's own "real" units are already
+# kcal/mol natively; ev_to_kcal_mol converts the DFT side up to match
+# (1 eV = 23.060548867 kcal/mol) -- MUST be recomputed if in.single_
+# point's `units real` directive ever changes. dest_dir (optional): if
+# given, copies the top number_to_copy force fields forward (e.g. for the
+# next, coordination-number/FT-MD comparison stage) via the same
+# strategy/number_to_copy/seed convention downselect_force_fields used.
+rank_reaxff_validation:
+  validation_ff_dir: MD/generation_0/single_points/reaxff_validation/aimd/force_fields
+  validation_reference_root: DFT/validation
+  training_ff_dir: MD/generation_0/single_points/reaxff_validation/training/force_fields
+  training_reference_root: DFT/training
+  validation_force_weight: 5.0
+  training_force_weight: 5.0
+  # Converts DFT's native eV/eV-per-Angstrom up to kcal/mol/kcal-mol-per-
+  # Angstrom (LAMMPS's own "real" units are already kcal/mol natively, so
+  # that side is left alone) -- kcal/mol throughout, not eV, since
+  # get_divisors can solve a different total-atom-count reduction per
+  # structure, so there's no single consistent atom count to normalize an
+  # eV value by across the whole comparison (see
+  # EnsembleFFFit.analysis.best_force_field.convert_units_to_kcal_mol).
+  ev_to_kcal_mol: 23.060548867
+  dest_dir: MD/generation_0/single_points/reaxff_validation/selected/force_fields
+  number_to_copy: 50
+  strategy: top
+  seed: null
+  # YAML-driven relative-energy comparison (see Paper_Analysis.md and
+  # relative_energy_comparison.py's own docstring) -- both training_yaml
+  # and validation_yaml must be set, or neither is used; leaving either
+  # one out falls back to the pre-existing behavior above (no new
+  # columns, no error).
+  # dict_parsing_num_processes: parse_labeled_tree (parsing every fitted
+  # force field's own properties.json tree -- the real bottleneck before
+  # the relative-energy comparison even starts) is parallelized across
+  # force-field labels via multiprocessing.Pool. Defaults to
+  # os.cpu_count(); uncomment to cap it lower.
+  # dict_parsing_num_processes: 32
+  training_yaml: DFT/reaxff_newest_kT.yml
+  validation_yaml: DFT/reaxff_validation.yml
+  relative_energy_task: MD/single_points/reaxff_validation/relative_energy_comparison.py
+  training_relative_energy_weight: 1.0
+  validation_relative_energy_weight: 1.0
+  # relative_energy_num_processes: ReaxEntry construction (the actual
+  # bottleneck -- one ReaxEntry per (target structure, force-field run))
+  # is parallelized across RUNS via multiprocessing.Pool (see
+  # RelativeEnergyComparison.compute's own docstring) -- defaults to
+  # os.cpu_count(), uncomment to cap it lower.
+  # relative_energy_num_processes: 32
+
+# Stage: stage_ft_md_force_fields. Stages EVERY fitted force field from
+# fine_tuning.run_directory (all 175, by explicit choice, confirmed
+# 2026-09 -- running the coordination check against the full ensemble, not
+# just rank_reaxff_validation's top picks, can catch a motif breakdown the
+# static single-point ranking missed) into finite_temperature_md_batch's
+# own force_fields tree, each as <ff_combo>/ffield. See _stage_force_fields
+# in run_pipeline.py (shared with stage_reaxff_validation_force_fields).
+ft_md_force_fields:
+  # Points at rank_reaxff_validation's own dest_dir -- only whatever that
+  # stage selected (its own number_to_copy/strategy, currently top 50)
+  # gets staged here, not the full ensemble. source_pattern: ffield since
+  # that tree's files are already renamed (not new_FF_*-named like raw
+  # fine_tuning.run_directory output) -- see _stage_force_fields'/
+  # run_stage_ft_md_force_fields's own docstrings. To run the full
+  # ensemble again instead, either set rank_reaxff_validation.
+  # number_to_copy to the full ensemble size, or point source_root back
+  # at FF/generation_0/1_10199 with source_pattern left at its default.
+  source_root: MD/generation_0/single_points/reaxff_validation/selected/force_fields
+  source_pattern: ffield
+  dest_roots:
+    - MD/generation_0/finite_temperature/coordination_check/force_fields
+  target_name: ffield
+
+# Stage: finite_temperature_md_batch. Replaces the old single-foundation-
+# model finite_temperature_md smoke test (below, disabled) for the
+# coordination-stability check: every staged force field (see
+# ft_md_force_fields) x every supercell structure (see
+# sample_ft_md_structures), each run as minimize -> room-temperature-only
+# NPT (in.npt_room_temp -- NOT in.matensemble's full melt/anneal cycle,
+# which is for a different purpose and unnecessary compute here).
+#
+# parent_levels=3 batches one chore per FORCE FIELD (each chore runs all 3
+# named structures for that ffield sequentially on one GPU) -- the user's
+# own sizing (2026-09): single GPU per run, <=25ps NPT after minimization,
+# so a handful of structures per chore should stay cheap.
+#
+# CONFIRMED EMPIRICALLY (2026-09, swept 0-8 against the real staged
+# force_fields/lammps_inputs trees via MDMatEnsemble.build_task_dicts
+# directly, not guessed): 3 through 7 all give exactly 175 chores x 3
+# structures (525 total structures, matches 175 staged ffields x 3 named
+# structures); 0-1 give 525 chores of 1 structure each (the user's own
+# fallback if per-force-field batching turns out to cause problems, e.g.
+# one slow/stuck structure blocking the rest of its ffield's chore -- a
+# config change only, no code change needed); 2 gives 350 mixed-size
+# chores (neither of the above -- confirmed NOT usable); 8 collapses
+# everything into 1 chore (the failure mode reaxff_validation_single_
+# points hit with an oversized value). Re-sweep if either
+# sample_ft_md_structures' or ft_md_force_fields' staged tree depth ever
+# changes.
+finite_temperature_md_batch:
+  run_directory: MD/generation_0/finite_temperature/coordination_check/force_fields
+  inputs_directory: MD/finite_temperature/coordination_check/lammps_inputs
+  check_files: [ffield]
+  ffield: ffield
+  structure: structure.lmp
+  in_file: in.npt_room_temp
+  lammps_task: lammps_reaxff_md.py
+  entry_point: run_finite_temperature_md
+  finished_file: properties.json
+  parent_levels: 3
+  num_tasks: 1
+  cores_per_task: 16
+  gpus_per_task: 1
+
+# Stage: check_coordination_stability. Compares each finite_temperature_
+# md_batch run's final structure (data.npt_relax) against its own pre-MD
+# structure.lmp (from sample_ft_md_structures) via pymatgen CrystalNN
+# coordination numbers, site-by-site, per element -- see MD/finite_
+# temperature/coordination_check/cn_checker.py's own docstring for the
+# metric, and run_check_coordination_stability's docstring for why
+# coordination_task/entry_point are dynamically imported (config-swappable
+# metric, matching fine_tuning.ff_task's own convention) rather than a
+# hardcoded import. oxi_dct is REQUIRED by cn_checker.py's CrystalNN
+# weighted-CN approach -- Bi2Se3/Bi4Se3's own formal oxidation states.
+check_coordination_stability:
+  run_directory: MD/generation_0/finite_temperature/coordination_check/force_fields
+  inputs_directory: MD/finite_temperature/coordination_check/lammps_inputs/structures
+  coordination_task: MD/finite_temperature/coordination_check/cn_checker.py
+  entry_point: check_coordination_stability
+  check_file: data.npt_relax
+  structure: structure.lmp
+  atom_style: charge
+  oxi_dct:
+    Bi: 3
+    Se: -2
+  use_weights: true
+  # agg: per-element CN deviation aggregation across sites -- 'mean'
+  # (default, robust to one outlier site) or 'median', vs. the original
+  # 'rms' (np.linalg.norm, lets one site's CN flip dominate the number).
+  agg: mean
+  # distance_cutoffs: passed to CrystalNN (default (0.5, 1), CrystalNN's
+  # own default). Widen this (e.g. [0.5, 2.0]) to widen CrystalNN's smooth
+  # distance-weight taper, which reduces sensitivity to small displacements
+  # for neighbors already in the Voronoi tessellation -- it does NOT stop
+  # the tessellation itself from discretely adding/dropping a neighbor,
+  # see cn_checker.py's own docstring.
+  distance_cutoffs: [0.5, 2.0]
+  json_file: MD/generation_0/finite_temperature/coordination_check/coordination_comparison.json
+  ranking_path: MD/generation_0/finite_temperature/coordination_check/coordination_ranking.txt
+
+select_next_generation_force_field:
+  # Objective-function ranking from run_rank_reaxff_validation, ascending
+  # by combined_score -- decides which candidate wins, coordination below
+  # is a go/no-go gate on top of that, not part of the score itself.
+  # Evaluates THIS generation's results (generation_number at the top of
+  # this file, 0) and creates the NEXT one (generation_number below, 1).
+  ranking_csv: MD/generation_0/single_points/reaxff_validation/selected/force_fields/ranking.csv
+  coordination_json: MD/generation_0/finite_temperature/coordination_check/coordination_comparison.json
+  # Bump this by hand each time a new generation is selected.
+  generation_number: 1
+  # Keep only the best coordination_percentile% of mean_cn_deviation among
+  # force fields with zero failed coordination MD runs (excludes the
+  # long, high-deviation tail).
+  coordination_percentile: 80
+  ffield_source_root: MD/generation_0/single_points/reaxff_validation/selected/force_fields
+  ffield_source_pattern: ffield
+  dest_root: FF
+  # selection_report_path defaults to FF/generation_<N>/selection_report.txt
