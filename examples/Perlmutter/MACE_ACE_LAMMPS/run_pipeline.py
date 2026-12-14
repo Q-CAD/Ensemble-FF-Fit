@@ -544,6 +544,26 @@ def ace_fit_env():
     }
 
 
+def _resolve_warm_start_from_selection(selection_root, combo_label):
+    """
+    Auto-resolves a combo's own warm_start_potential from a PRIOR
+    generation's select_ace_validation_force_field output
+    (<selection_root>/<combo_label>/<member>/FF_<member>.yaml) instead of a
+    hand-set literal path -- the "generation-chaining" convenience
+    build_ff_inputs' own docstring describes. Raises rather than guessing
+    if the match isn't exactly one file: a stale, missing, or ambiguous
+    (re-run) selection should stop the run, not silently cold-start or
+    pick an arbitrary member.
+    """
+    matches = sorted(Path(selection_root).glob(f"{combo_label}/*/FF_*.yaml"))
+    if len(matches) != 1:
+        raise ValueError(
+            f"warm_start_from_selection resolution for combo {combo_label!r}: expected exactly one "
+            f"'{selection_root}/{combo_label}/*/FF_*.yaml' match, found {len(matches)}: {matches}. "
+            "Set warm_start_potential explicitly instead if this combo's selection is genuinely ambiguous.")
+    return matches[0]
+
+
 def build_ff_inputs(config, stage_key='build_ff_inputs'):
     """
     ACE ensemble fitting, generalized over MULTIPLE training-subset
@@ -572,10 +592,65 @@ def build_ff_inputs(config, stage_key='build_ff_inputs'):
 
     Cold start (a combo's own warm_start_potential unset/null): falls back
     to DEFAULT_COLD_START_POTENTIAL_CONFIG above. Warm start:
-    potential.filename (NOT potential.initial_potential, which would
-    trigger pyace's "ladder scheme" -- progressive basis-size growth --
-    rather than genuine continued optimization of an already-same-size
-    basis).
+    potential.filename by default (continues optimizing an already-
+    same-size basis) -- see warm_start_mode below for the other real
+    warm-start mechanism, potential.initial_potential (pyace's own
+    "ladder scheme", progressive basis-size growth).
+
+    Two further, independent per-combo axes beyond the base warm-start-or-
+    cold-start choice above, both optional and both no-ops unless
+    configured (existing configs behave identically to before either was
+    added):
+
+    warm_start_from_selection (generation-chaining, auto warm-start):
+    instead of a hand-set literal warm_start_potential path, point this at
+    a PRIOR generation's own select_ace_validation_force_field dest_root
+    (e.g. a previous run's 'MD/ace_validation/selected') and this combo's
+    own winning FF from that selection -- <warm_start_from_selection>/
+    <label>/*/FF_*.yaml -- is resolved automatically (see
+    _resolve_warm_start_from_selection below). Exactly one match is
+    required; zero or multiple raise rather than guessing, since silently
+    cold-starting or picking an arbitrary member would be a correctness
+    bug, not a convenience. A literal warm_start_potential, if also given,
+    takes precedence (never overridden by auto-resolution).
+
+    warm_start_mode ('filename', the default, or 'initial_potential'):
+    which potential_config key the resolved warm-start path is written
+    into. 'filename' is a genuine continued fit of an ALREADY-same-size
+    basis (what every combo in this example has used so far).
+    'initial_potential' instead triggers pyace's own basis-GROWTH ladder:
+    the new fit's basis_sizes/basis_sizes-via-potential_config can be
+    LARGER than the warm-start source's own, and pyace initializes the
+    new (larger) coefficients from the smaller fit before continuing
+    optimization. This is real, validated project history, not a
+    hypothetical: the production Pd-Se pipeline's own current radial/
+    angular basis settings (nradmax_by_orders/lmax_by_orders) were chosen
+    exactly this way -- fit a minimal basis first, confirm convergence,
+    then grow it via a potential.initial_potential warm-start from that
+    smaller fit, not by independently fitting several fixed sizes and
+    comparing. See the README's own "Growing the basis via warm-start"
+    section for the worked two-combo pattern (small-basis combo first,
+    then a second combo with warm_start_mode: initial_potential pointing
+    at the first combo's own selected output, optionally chained via
+    warm_start_from_selection above). This is a DIFFERENT, restart-
+    sensitive mechanism from basis_sizes below (which fits several
+    INDEPENDENT fixed-basis-size members side by side, each its own cold/
+    warm start) -- reach for initial_potential when you want one basis to
+    genuinely grow out of a smaller, already-converged one; reach for
+    basis_sizes when you want several fixed sizes compared on equal
+    footing.
+
+    basis_sizes (optional list of {label, potential_config} dicts): when
+    set, build_ace_ensemble_inputs is called once per entry (each entry's
+    own potential_config layered on top of this combo's own resolved one),
+    writing to combo_dir/<basis_label>/<member>/ instead of
+    combo_dir/<member>/ directly -- one level deeper, exactly how combo
+    labels themselves already nest one level under ace_inputs_dir. Absent
+    (the default), behavior is unchanged: flat combo_dir/<member>/.
+    fit_and_validate/_stage_ace_force_fields/select_ace_validation_force_field's
+    own _destage_label all discover members via a depth-flexible walk
+    (glob/rglob by relative path, not a fixed one-level iterdir()), so no
+    further configuration is needed anywhere else to use this.
     """
     from EnsembleFFFit.potential.ace.build_ace_dataset import write_ace_dataset
     from EnsembleFFFit.potential.ace.build_ace_ensemble_inputs import build_ace_ensemble_inputs
@@ -642,31 +717,64 @@ def build_ff_inputs(config, stage_key='build_ff_inputs'):
             backend_config = {'evaluator': 'pyace', 'parallel_mode': 'process', 'n_workers': cores_per_task}
 
         warm_start_potential = combo.get('warm_start_potential')
+        warm_start_from_selection = combo.get('warm_start_from_selection')
+        if not warm_start_potential and warm_start_from_selection:
+            warm_start_potential = _resolve_warm_start_from_selection(warm_start_from_selection, label)
+            print(f"{stage_key}: combo {label!r} auto-resolved warm_start_potential={warm_start_potential} "
+                  f"from warm_start_from_selection={warm_start_from_selection}")
+
         if warm_start_potential:
+            warm_start_mode = combo.get('warm_start_mode', 'filename')
+            if warm_start_mode not in ('filename', 'initial_potential'):
+                raise ValueError(f"{stage_key}: combo {label!r} warm_start_mode must be 'filename' or "
+                                  f"'initial_potential', got {warm_start_mode!r}")
             potential_config = {
-                'filename': str(Path(warm_start_potential).resolve()),
+                warm_start_mode: str(Path(warm_start_potential).resolve()),
                 'reset': combo.get('warm_start_reset', False),
             }
-            print(f"{stage_key}: combo {label!r} warm-starting from {potential_config['filename']} "
-                  f"(reset={potential_config['reset']})")
+            print(f"{stage_key}: combo {label!r} warm-starting from {potential_config[warm_start_mode]} "
+                  f"(mode={warm_start_mode}, reset={potential_config['reset']})")
         else:
             potential_config = combo.get('potential_config', DEFAULT_COLD_START_POTENTIAL_CONFIG)
             print(f"{stage_key}: combo {label!r} cold start (no warm_start_potential configured)")
 
-        written = build_ace_ensemble_inputs(
-            dataset_path=dataset_path,
-            output_dir=combo_dir,
-            elements=elements,
-            seeds=tuple(combo.get('seeds', (0, 1, 2))),
-            kappa_grid_kwargs=combo.get('kappa_grid_kwargs'),
-            total_cap=combo.get('total_cap', 10),
-            sample_seed=combo.get('seed', 0),
-            potential_config=potential_config,
-            fit_config=combo.get('fit_config'),
-            backend_config=backend_config,
-            test_filename=resolved_validation_dataset_path,
-        )
-        print(f"{stage_key}: combo {label!r} -- wrote {len(written)} ensemble member folder(s) under {combo_dir}")
+        basis_sizes = combo.get('basis_sizes')
+        if basis_sizes:
+            for basis_entry in basis_sizes:
+                basis_label = basis_entry['label']
+                basis_dir = combo_dir / basis_label
+                basis_potential_config = dict(potential_config)
+                basis_potential_config.update(basis_entry.get('potential_config', {}))
+                written = build_ace_ensemble_inputs(
+                    dataset_path=dataset_path,
+                    output_dir=basis_dir,
+                    elements=elements,
+                    seeds=tuple(combo.get('seeds', (0, 1, 2))),
+                    kappa_grid_kwargs=combo.get('kappa_grid_kwargs'),
+                    total_cap=combo.get('total_cap', 10),
+                    sample_seed=combo.get('seed', 0),
+                    potential_config=basis_potential_config,
+                    fit_config=combo.get('fit_config'),
+                    backend_config=backend_config,
+                    test_filename=resolved_validation_dataset_path,
+                )
+                print(f"{stage_key}: combo {label!r} basis {basis_label!r} -- wrote {len(written)} "
+                      f"ensemble member folder(s) under {basis_dir}")
+        else:
+            written = build_ace_ensemble_inputs(
+                dataset_path=dataset_path,
+                output_dir=combo_dir,
+                elements=elements,
+                seeds=tuple(combo.get('seeds', (0, 1, 2))),
+                kappa_grid_kwargs=combo.get('kappa_grid_kwargs'),
+                total_cap=combo.get('total_cap', 10),
+                sample_seed=combo.get('seed', 0),
+                potential_config=potential_config,
+                fit_config=combo.get('fit_config'),
+                backend_config=backend_config,
+                test_filename=resolved_validation_dataset_path,
+            )
+            print(f"{stage_key}: combo {label!r} -- wrote {len(written)} ensemble member folder(s) under {combo_dir}")
 
 
 def fit_and_validate(config, stage_key='fit_and_validate'):
@@ -678,6 +786,14 @@ def fit_and_validate(config, stage_key='fit_and_validate'):
     under a combo label. FF/ace_fit.py itself needs NO changes -- it only
     ever sees one work_dir/results_dir per chore, nesting depth above that
     is invisible to it.
+
+    Member discovery is depth-FLEXIBLE (rglob for config_filename anywhere
+    under a combo_dir, not a fixed one-level iterdir()) so a combo using
+    build_ff_inputs' own optional basis_sizes axis -- which nests one
+    level deeper still, ace_inputs_dir/<combo_label>/<basis_label>/
+    <member>/ -- is discovered correctly with no extra configuration here;
+    a combo without basis_sizes is unaffected (its members sit directly
+    under combo_dir, found exactly as before).
     """
     from matensemble.pipeline import Pipeline
     from matensemble.model import Resources
@@ -699,15 +815,16 @@ def fit_and_validate(config, stage_key='fit_and_validate'):
     chore_specs = []
     for combo_dir in combo_dirs:
         member_dirs = sorted(
-            (d for d in combo_dir.iterdir() if d.is_dir() and (d / config_filename).is_file()),
-            key=lambda d: d.name,
+            (p.parent for p in combo_dir.rglob(config_filename)),
+            key=lambda d: d.relative_to(combo_dir).as_posix(),
         )
         for member_dir in member_dirs:
+            member_label = member_dir.relative_to(combo_dir).as_posix().replace('/', '_')
             chore_specs.append((combo_dir.name, {
                 'config': str((member_dir / config_filename).resolve()),
                 'results_dir': str(member_dir),
                 'work_dir': str(member_dir),
-                'name': f'FF_{combo_dir.name}_{member_dir.name}',
+                'name': f'FF_{combo_dir.name}_{member_label}',
                 'ff_task': ff_task,
                 'entry_point': entry_point,
                 'finished_file': finished_file,
@@ -967,6 +1084,15 @@ def _stage_ace_force_fields(sources, dest_roots, member_pattern='FF_*.yaml', tar
     stage-key config blocks) -- labeling each staged member
     combo_label_member avoids collisions, since every combo's own members
     are numbered independently starting from 0.
+
+    Member discovery is depth-FLEXIBLE (rglob for member_pattern anywhere
+    under source_root, grouped by parent directory, not a fixed one-level
+    iterdir()) -- so a combo using build_ff_inputs' own optional
+    basis_sizes axis (one level deeper, source_root/<basis_label>/
+    <member>/) is discovered correctly, labeled combo_label_basisLabel_member
+    (full relative path, underscore-joined) with no further changes needed
+    here. A combo without basis_sizes is unaffected (members sit directly
+    under source_root, found and labeled exactly as before).
     """
     dest_roots = [Path(d) for d in dest_roots]
     staged_members = []
@@ -978,14 +1104,19 @@ def _stage_ace_force_fields(sources, dest_roots, member_pattern='FF_*.yaml', tar
             raise FileNotFoundError(
                 f"_stage_ace_force_fields: source_root {source_root} (combo {combo_label!r}) does not "
                 f"exist -- has build_ff_inputs been run yet?")
-        for member_dir in sorted(p for p in source_root.iterdir() if p.is_dir()):
-            matches = sorted(member_dir.glob(member_pattern))
+
+        matches_by_dir = {}
+        for match in source_root.rglob(member_pattern):
+            matches_by_dir.setdefault(match.parent, []).append(match)
+
+        for member_dir in sorted(matches_by_dir, key=lambda d: d.relative_to(source_root).as_posix()):
+            matches = sorted(matches_by_dir[member_dir])
             if len(matches) != 1:
-                if matches:
-                    skipped.append((member_dir, len(matches)))
+                skipped.append((member_dir, len(matches)))
                 continue
 
-            label = f"{combo_label}_{member_dir.name}"
+            member_label = member_dir.relative_to(source_root).as_posix().replace('/', '_')
+            label = f"{combo_label}_{member_label}"
             yace_cache = member_dir / target_name
             _convert_yaml_to_yace(matches[0], yace_cache)
 
@@ -1226,10 +1357,13 @@ def select_ace_validation_force_field(config, stage_key='select_ace_validation_f
     in stage_ace_validation_force_fields' own shared comparison tree) --
     select_and_copy instead needs to resolve against the ORIGINAL,
     un-staged fitted-potential tree (ace_inputs_dir/<combo_label>/<member>/,
-    nested), so labels are reconstructed here as combo_label/member (a
-    REAL path separator) by splitting each staged label back apart using
-    the known combo labels from training_subsets_by_combo -- see
-    _destage_label below.
+    nested -- or ace_inputs_dir/<combo_label>/<basis_label>/<member>/ for a
+    combo using build_ff_inputs' own optional basis_sizes axis), so labels
+    are reconstructed here as combo_label/member (a REAL path separator,
+    with an extra /basis_label segment when applicable) by splitting each
+    staged label back apart using the known combo labels (and each
+    combo's own known basis_sizes labels, if configured) from
+    training_subsets_by_combo -- see _destage_label below.
     """
     from EnsembleFFFit.analysis.downselect_force_fields import select_and_copy
 
@@ -1247,15 +1381,29 @@ def select_ace_validation_force_field(config, stage_key='select_ace_validation_f
     strategy = cfg.get('strategy', 'top')
 
     combo_labels = sorted((c['label'] for c in combos), key=len, reverse=True)
+    combo_basis_labels = {
+        c['label']: sorted((b['label'] for b in c.get('basis_sizes', [])), key=len, reverse=True)
+        for c in combos
+    }
 
     def _destage_label(staged_label):
         """combo_label_member (staged-tree form) -> combo_label/member (nested-tree
         form) -- tries the longest combo label first so e.g. 'tier4_specific_1'
-        doesn't wrongly match a shorter combo label that happens to be a prefix."""
+        doesn't wrongly match a shorter combo label that happens to be a prefix.
+        If that combo configures basis_sizes, a second pass tries its own known
+        basis labels (same longest-first convention) against whatever remains,
+        reconstructing combo_label/basis_label/member instead -- a combo with no
+        basis_sizes falls straight through to the plain combo_label/member form,
+        unchanged from before this axis existed."""
         for combo_label in combo_labels:
             prefix = combo_label + '_'
             if staged_label.startswith(prefix):
-                return f"{combo_label}/{staged_label[len(prefix):]}"
+                remainder = staged_label[len(prefix):]
+                for basis_label in combo_basis_labels.get(combo_label, []):
+                    basis_prefix = basis_label + '_'
+                    if remainder.startswith(basis_prefix):
+                        return f"{combo_label}/{basis_label}/{remainder[len(basis_prefix):]}"
+                return f"{combo_label}/{remainder}"
         raise ValueError(f"{stage_key}: staged label {staged_label!r} doesn't start with any known "
                           f"combo label {combo_labels} -- can't resolve it back to the original "
                           f"fitted-potential tree.")

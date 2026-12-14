@@ -285,6 +285,20 @@ returns), `in.single_points_tier3.json`'s own `phase_candidates` list has to be 
 sync by hand if you point this example at a different `validation_root` or chemical
 system (see Known Limitations below).
 
+**Rescaling, defects, and energy-cutoff downselection are all genuinely present and
+wired up here already** (a question worth answering explicitly, since it's easy to read
+this pipeline as "just" an MD-sampling loop and miss these three): defects come from
+`generate_defect_structures`'s own `generate_site_swaps` (a deliberately simple,
+hand-written random Pd<->Se pairwise site-swap at a configurable concentration — not the
+symmetry-aware `pymatgen.analysis.defects` generator used elsewhere in the Pd-Se project,
+a deliberate scope choice since symmetry enumeration was confirmed slow at these
+supercell sizes); every one of those defected structures is then isotropically
+volume-rescaled by `rescale_volume` across `volume_fractions` (default `(0.95, 1.0,
+1.05)`) *inside the same generator call* (lines 303-304), not as a separate step; and
+energy-cutoff-based downselection is `downselect_structures_tier2`'s own `rank_by:
+energy_per_atom` + `n_per_group` (described just above) — all three, together, are what
+actually produces tier 2/3/4's training data, not a hypothetical extension.
+
 ### 5.3 ACE ensemble fitting
 
 `build_ff_inputs` fits one or more *named training-subset combinations*
@@ -309,6 +323,107 @@ folder, dispatching to `FF/ace_fit.py`'s `run_ace_fit` (ported as-is from the co
 Pd-Se pipeline — the nested combo/member directory structure is invisible to it, since
 it only ever sees one `work_dir`/`results_dir` per chore). See Pitfalls below for two
 real gotchas in that script worth knowing before you touch it.
+
+#### 5.3.1 Generation-chaining (auto warm-start across generations)
+
+Every combo already supports a literal `warm_start_potential` path (`potential.filename`
+— continues optimizing an already-same-size basis). Chaining several generations by hand
+used to mean setting that path by hand each time; `build_ff_inputs` now also accepts an
+optional `warm_start_from_selection: <path>` per combo — point it at a *prior*
+generation's own `select_ace_validation_force_field.dest_root` (e.g. a previous run's
+`MD/ace_validation/selected`) and this combo's own winning fit from that selection is
+resolved automatically, via `<warm_start_from_selection>/<combo_label>/*/FF_*.yaml`
+(exactly one match is required — zero or several raise a clear error rather than
+silently cold-starting or guessing a member). A literal `warm_start_potential`, if also
+set, always takes precedence. Nothing changes for a combo that sets neither key — this
+is purely additive.
+
+```yaml
+# generation_1 (cold start)
+build_ff_inputs:
+  ace_inputs_dir: FF/generation_1
+  training_subsets_by_combo:
+    - label: tier4_specific
+      warm_start_potential: null
+      ...
+select_ace_validation_force_field:
+  dest_root: MD/ace_validation/selected/generation_1
+
+# generation_2 (auto-chained from generation_1's own selection)
+build_ff_inputs:
+  ace_inputs_dir: FF/generation_2
+  training_subsets_by_combo:
+    - label: tier4_specific
+      warm_start_from_selection: MD/ace_validation/selected/generation_1
+      ...
+```
+
+#### 5.3.2 Basis-size/resolution-scan axis
+
+An optional per-combo `basis_sizes: [{label, potential_config}, ...]` list builds
+several **independent**, fixed-basis-size ensemble members side by side — useful for
+comparing final accuracy across basis sizes on equal footing. When set,
+`build_ace_ensemble_inputs` is called once per entry (each entry's own `potential_config`
+layered on top of the combo's own resolved one — e.g. overriding
+`functions.nradmax_by_orders`/`lmax_by_orders`), writing to
+`FF/generation_N/<combo_label>/<basis_label>/<member>/` — one level deeper than a combo
+without this axis, which keeps its existing flat `<combo_label>/<member>/` shape with
+zero behavior change. `fit_and_validate`, `stage_ace_validation_force_fields`, and
+`select_ace_validation_force_field` all discover members via a depth-flexible walk
+(by relative path, not a fixed nesting depth), so no further configuration is needed to
+use this axis end to end.
+
+**This is a different mechanism from basis-size *growth*** (next section) — it fits
+several basis sizes independently (each its own cold/warm start), it does not grow one
+basis out of another.
+
+#### 5.3.3 Growing the basis via warm-start: `potential.initial_potential` vs. `potential.filename`
+
+This is real, validated project history, not a hypothetical: the production Pd-Se
+pipeline's own current radial/angular basis settings (`nradmax_by_orders`/
+`lmax_by_orders`) were **not** chosen by independently fitting several fixed sizes and
+comparing (5.3.2 above) — they were chosen by genuinely **growing** the basis: fit a
+minimal basis first, confirm it converges well, then warm-start a *larger* basis from
+that smaller fit's own coefficients. pyace supports this natively via
+`potential.initial_potential` (as opposed to `potential.filename`, which continues
+optimizing an already-same-size basis) — setting `initial_potential` instead triggers
+pyace's own "ladder scheme": the new, larger basis's additional coefficients are
+initialized from the smaller fit before optimization continues, rather than starting
+from scratch.
+
+`build_ff_inputs` exposes this via a new per-combo `warm_start_mode` key (`'filename'`,
+the default — unchanged behavior for every existing combo — or `'initial_potential'`),
+which simply controls which `potential_config` key the resolved warm-start path (either
+a literal `warm_start_potential` or an auto-resolved `warm_start_from_selection`, 5.3.1
+above) gets written into:
+
+```yaml
+# Step 1: small basis, fit to convergence.
+build_ff_inputs:
+  ace_inputs_dir: FF/basis_ladder/small
+  training_subsets_by_combo:
+    - label: tier4_specific
+      potential_config: {functions: {nradmax_by_orders: [2, 1], lmax_by_orders: [0, 0]}}
+      warm_start_potential: null   # cold start
+      ...
+select_ace_validation_force_field:
+  dest_root: MD/ace_validation/selected/basis_ladder_small
+
+# Step 2: grow the basis, warm-started from step 1's own winner.
+build_ff_inputs:
+  ace_inputs_dir: FF/basis_ladder/large
+  training_subsets_by_combo:
+    - label: tier4_specific
+      potential_config: {functions: {nradmax_by_orders: [4, 2], lmax_by_orders: [0, 1]}}
+      warm_start_from_selection: MD/ace_validation/selected/basis_ladder_small
+      warm_start_mode: initial_potential   # grow, don't just continue the same size
+      ...
+```
+
+Reach for `initial_potential`/`warm_start_mode` when you want one basis to genuinely grow
+out of a smaller, already-converged one (what actually produced this project's current
+basis settings); reach for `basis_sizes` (5.3.2) when you want several fixed sizes
+compared side by side instead.
 
 ### 5.4 Static ACE validation + selection
 
@@ -382,16 +497,62 @@ pymatgen's `CrystalNN`): same two-stage design (an independent dynamic-stability
 top of the static ranking), different physics, because the two example pipelines fit
 genuinely different force-field formats.
 
+### 5.6 Extending: a local-environment/ACE-descriptor phase classifier (not implemented here — a pointer, not working code)
+
+`check_structural_stability`'s RDF/z-density/MSD metrics (5.5) answer "did this phase
+stay structurally stable" in aggregate — they don't say *what*, per atom, a structure
+that's drifted away from its starting phase actually turned into. A genuinely different,
+complementary diagnostic for that question already exists as real, working
+`Ensemble-FF-Fit` core code — `EnsembleFFFit.analysis.local_environment_{library,
+classify,fingerprints,io}` — just never wired into *this* example as a stage, since
+calibrating it well enough to trust is itself a real, system-specific effort (see below),
+not a drop-in.
+
+The pieces: `local_environment_fingerprints.load_ace_basis`/`compute_ace_fingerprints`
+project each atom's local environment through a fitted ACE potential's own basis into a
+descriptor vector; `local_environment_library.build_canonical_library(reference_phases,
+bset, ...)` takes a `{phase_label: [Atoms, ...]}` dict (one or more reference structures
+per phase — e.g. this example's own validation-phase structures from 5.4) and finds one
+or more canonical fingerprints per `(phase, species)` via agglomerative clustering (so a
+phase whose sublattice genuinely splits into several distinct site types, e.g. a surface
+vs. bulk site, gets more than one reference cluster, not one blurred average);
+`local_environment_classify.classify_structure`/`smooth_membership_by_neighbors`/
+`calibrate_uncertain_threshold` then classify a real structure (e.g. a frame from one of
+5.5's own `md_run.traj`/`md_run_unwrapped.traj` structural-stability trajectories)
+against that library — soft per-atom phase membership, neighbor-shell smoothing, and an
+`'Uncertain'` label for atoms that genuinely fall in a cross-phase confusion zone, rather
+than a hard, overconfident argmax everywhere.
+
+Setting this up for a new system means re-validating, not reusing, its exposed
+hyperparameters (straight from `local_environment_classify.py`'s own module docstring,
+written specifically so a user on a different system knows what to re-check rather than
+trust blindly): `basis_path` (which fitted potential/generation's ACE descriptors to use
+— shown to shift real classified fractions substantially between a 3-body and a 4-body
+basis on one system), `temperature_factor` (softmax sharpness — swept over a small grid
+against self-validation accuracy, not guessed), `uncertain_percentile` (where "confident"
+ends — a genuine conservatism choice, kept as parallel outputs rather than collapsed to
+one value), `cluster_distance_threshold`/`min_cluster_fraction` (site-type clustering
+granularity — real, documented gap: never itself swept), `n_iterations` (neighbor-shell
+smoothing depth), and `min_confusion_rate` (composite/"mixed"-label threshold — flagged
+there as not yet validated against real trajectory data). None of these numbers should be
+copied from a Pd-Se system onto a different chemistry; the *methodology* (sweep each one
+against self-validation accuracy before trusting it) is what generalizes.
+
+Wiring this in as a new stage here would look like: a `classify_local_environment` stage
+parallel to `check_structural_stability`, reading the same staged `.traj` trajectories
+and the same validation-phase reference structures already exported by
+`prepare_ace_validation_structures`, writing a per-frame phase-fraction CSV next to
+`structural_stability_summary.csv` — deliberately not built in this pass, since (per this
+example's own purpose, a worked but intentionally lean distillation recipe) calibrating
+the hyperparameters above well enough to trust its output is its own real effort, not
+something to bolt on speculatively.
+
 ## 6. Known limitations / deferred items
 
 - **No per-training-subset weighting.** Every structure drawn from a combo's resolved
   `subsets` is weighted identically in that combo's dataset — there's no mechanism yet
   to, say, down-weight tier 3's deliberately-unphysical defect concentrations relative
   to tier 4's phase-specific data within the same combo.
-- **No `warm_start_from` auto-resolution across generations.** `warm_start_potential`
-  must be a literal path you set by hand; there's no equivalent yet of the companion
-  pipeline's generation-chaining convenience for automatically picking up the previous
-  generation's selected potential.
 - **MD-staging member selection is manual.** `stage_structural_stability_force_fields.
   members` is a hand-maintained list of `{source, label}` entries — there's no stage
   that reads `rank_ace_validation`'s own ranking.csv and auto-selects the top member per

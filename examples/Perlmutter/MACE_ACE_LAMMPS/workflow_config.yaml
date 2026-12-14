@@ -451,6 +451,32 @@ build_ff_inputs:
       seeds: [0, 1]
       kappa_grid_kwargs: {kappa_range: [0.5, 0.5], kappa_num: 1}
       total_cap: 2
+      # --- Discoverable but UNUSED by the smoke test (left commented out
+      # so the fast default stays cold-start/single-basis/4-member) ---
+      # See README.md 5.3.1/5.3.2/5.3.3 for the full explanation of each.
+      #
+      # Generation-chaining (auto warm-start): instead of a literal
+      # warm_start_potential path, point this at a PRIOR run's own
+      # select_ace_validation_force_field.dest_root -- this combo's own
+      # winning FF from that selection is resolved automatically.
+      # warm_start_from_selection: MD/ace_validation/selected/generation_1
+      #
+      # Basis-size/resolution-scan axis: builds INDEPENDENT fixed-basis-
+      # size members side by side (own cold/warm start each), nested one
+      # level deeper (<combo_label>/<basis_label>/<member>/).
+      # basis_sizes:
+      #   - label: body2
+      #     potential_config: {functions: {nradmax_by_orders: [2, 1], lmax_by_orders: [0, 0]}}
+      #   - label: body3
+      #     potential_config: {functions: {nradmax_by_orders: [4, 2], lmax_by_orders: [0, 1]}}
+      #
+      # Basis-size GROWTH (a different mechanism from basis_sizes above --
+      # grows ONE basis out of a smaller, already-converged fit, rather
+      # than fitting several fixed sizes independently). Pair with either
+      # warm_start_potential or warm_start_from_selection pointed at the
+      # smaller fit's own selection; this just picks which potential_config
+      # key the resolved path goes into.
+      # warm_start_mode: initial_potential   # default: filename
 
 # Stage: fit_and_validate -- submits one ACE-fitting chore per
 # (combo_label, member) folder under build_ff_inputs' own ace_inputs_dir.
