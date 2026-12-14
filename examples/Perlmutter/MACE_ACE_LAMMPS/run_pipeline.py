@@ -1274,6 +1274,7 @@ def rank_ace_validation(config, stage_key='rank_ace_validation'):
     reimplementation.
     """
     from EnsembleFFFit.analysis.best_force_field import rank_force_fields_combined, rotate_reference_forces_to_lammps_frame
+    from EnsembleFFFit.utilities.general import print_and_write
     from EnsembleFFFit.analysis.dict_parsers import parse_labeled_tree, parse_reference_tree, PropertiesOnlyParser
 
     cfg = config[stage_key]
@@ -1366,6 +1367,7 @@ def select_ace_validation_force_field(config, stage_key='select_ace_validation_f
     training_subsets_by_combo -- see _destage_label below.
     """
     from EnsembleFFFit.analysis.downselect_force_fields import select_and_copy
+    from EnsembleFFFit.utilities.general import print_and_write
 
     cfg = config[stage_key]
     ranking_csv = cfg.get('ranking_csv') or os.path.join(
