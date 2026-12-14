@@ -48,9 +48,18 @@ RUN /opt/basic/bin/python -m pip install \
     --index-url https://download.pytorch.org/whl/cu126
 
 # MACE (the teacher potential's own format) + its CUDA tensor-product
-# accelerator (mace/cuda extras).
+# accelerator (mace/cuda extras). This example only ever runs MACE in
+# inference mode (teacher_preparation's own docstring: "this stage does
+# not repeat fine-tuning" -- the teacher is a bring-your-own, already
+# fine-tuned checkpoint, used here only for structure-generation sampling,
+# single-point labeling, and LAMMPS MLIAP conversion), so it has no actual
+# need for --freeze (added in mace-torch 0.3.15) the way RMG_MACE_ASE/
+# VASP_MACE_ASE's own Dockerfiles do (both of which DO fine-tune MACE
+# ensembles here). Pinned to 0.3.16 anyway, matching those two Dockerfiles'
+# own version exactly -- consistency across this repo's three MACE-using
+# examples, not a functional requirement of this one.
 RUN /opt/basic/bin/python -m pip install \
-    "mace-torch" \
+    "mace-torch==0.3.16" \
     "cuequivariance>0.6.0" \
     "cuequivariance-torch>0.6.0" \
     "cuequivariance-ops-torch-cu12>0.6.0"

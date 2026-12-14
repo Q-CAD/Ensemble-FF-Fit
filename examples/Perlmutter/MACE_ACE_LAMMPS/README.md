@@ -109,6 +109,15 @@ you rebuild it for yourself:
   confirmed by direct inspection, no LAMMPS-related install step exists in any of this
   project's own Dockerfiles. Verify this holds for your own base image before relying
   on it, the way `VASP_ReaxFF_LAMMPs/README.md` step 1 verifies its own LAMMPS build.
+- **`mace-torch==0.3.16`, pinned purely for cross-example consistency, not because this
+  example needs it.** This pipeline only ever runs the MACE teacher in inference mode
+  (structure-generation sampling, single-point labeling, LAMMPS MLIAP conversion) — it
+  never fine-tunes MACE itself (`teacher_preparation`'s own docstring: "this stage does
+  not repeat fine-tuning"; there's no `FF/mace_fit.py` here, unlike `RMG_MACE_ASE`/
+  `VASP_MACE_ASE`). `--freeze`/LoRA-style fine-tuning (added in mace-torch 0.3.15,
+  what those two *other* examples' own Dockerfiles pin 0.3.16 for) therefore has no
+  bearing here — this pin just matches their version so the three examples' MACE stack
+  doesn't drift apart for no reason, not a functional requirement of this one.
 - **`pyace` is pinned, not tracking upstream's default branch**, to commit
   `66c35ea6e5dbed2857d423952b922183206c140e` (`pyace 0.2.7+192.g66c35ea`) — confirmed,
   by direct inspection of a real running container, to be the exact revision every fit
