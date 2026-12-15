@@ -1,0 +1,7 @@
+{
+    "ensemble": "nvt",
+    "temperature": 300,
+    "timestep": 0.001,
+    "nsteps": 1000,
+    "frequency": 50
+}

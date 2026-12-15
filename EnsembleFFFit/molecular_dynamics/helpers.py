@@ -1,6 +1,5 @@
 import ast
 from pymatgen.io.lammps.data import LammpsData
-#from torch_sim.quantities import calc_kinetic_energy, calc_temperature
 
 
 def parse_list(arg):
@@ -104,34 +103,3 @@ def import_lammps_mliap(lammps_module):
             "likely wasn't compiled with MLIAP_ENABLE_PYTHON=yes and PKG_ML-IAP=yes."
         ) from e
     return lammps_module.mliap
-
-
-def make_prop_calculators(mapping):
-    """
-    Given a dict of { name: freq }, return the prop_calculators dict
-    where each name is wired up to the correct lambda for MaceModel.
-    Supported names: 'potential_energy', 'kinetic_energy', 'temperature', 'forces'
-    """
-    pc = {}
-    for name, freq in mapping.items():
-        if name == "potential_energy":
-            func = lambda s, m: m(s)["energy"]
-        elif name == "forces":
-            func = lambda s, m: m(s)["forces"].cpu()
-        elif name == "kinetic_energy":
-            func = lambda s, m: calc_kinetic_energy(
-                momenta=s.momenta,
-                masses=s.masses,
-                velocities=None
-            ).unsqueeze(0)
-        elif name == "temperature":
-            func = lambda s, m: calc_temperature(
-                momenta=s.momenta,
-                masses=s.masses,
-                velocities=None,
-            ).unsqueeze(0)
-        else:
-            raise ValueError(f"Unknown prop name: {name!r}")
-        pc[freq] = pc.get(freq, {})
-        pc[freq][name] = func
-    return pc

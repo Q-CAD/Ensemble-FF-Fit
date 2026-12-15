@@ -1,0 +1,23 @@
+# TorchSim + MACE example -- a single stage, run against a pretrained
+# MACE-MP foundation model (no fine-tuning). Prereqs (run once, by hand,
+# from the login node -- see each script's own docstring):
+#   python download_checkpoint.py small      # prints this file's own path
+#   python structures/build_structures.py    # writes the 3 POSCARs below
+
+torchsim_md:
+  structures_root: structures
+  # Copied here from download_checkpoint.py's own printed path (under
+  # ~/.cache/mace -- CFS home, not $SCRATCH) because the container's own
+  # bind mounts only cover $SCRATCH; CFS home isn't visible inside it at
+  # all, confirmed via a real run-time FileNotFoundError (2026-12-15).
+  foundation_model: checkpoints/20231210mace128L0_energy_epoch249model
+  task_command: MD/torchsim_inputs/torch_sim_mace.py
+  entry_point: run_torchsim_md
+  in_file: MD/torchsim_inputs/in.md_nvt.json
+  output_root: MD/output
+  num_tasks: 1
+  # 15, not 16 -- confirmed in this project's own development: on a
+  # single-node allocation, cores_per_task=16 leaves the node's 1 GPU idle
+  # (MatEnsemble's own node-sizing quirk, not specific to TorchSim).
+  cores_per_task: 15
+  gpus_per_task: 1

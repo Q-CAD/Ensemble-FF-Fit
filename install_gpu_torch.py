@@ -43,9 +43,12 @@ PLATFORM_MAP = {
     },
     # Added for the Pathfinder QE/pyACE/TorchSim pipeline -- cuda12.4's torch==2.6.0
     # is too old for torch-sim-atomistic (its required nvalchemi-toolkit-ops[torch]
-    # dependency pins torch>=2.8.0; installing the `torchsim` extra against the
-    # cuda12.4 pin silently drags pip's resolver up to an unpinned, untested
-    # torch==2.14.0+cu13 stack instead of erroring, which is exactly the failure
+    # dependency pins torch>=2.10.0 as of nvalchemi-toolkit-ops 0.6.0/torch-sim-atomistic
+    # 0.7.0, confirmed directly against PyPI metadata 2026-12-14 -- this was torch>=2.8.0
+    # at the time this comment was first written, so the exact version has drifted, but
+    # cuda12.4's torch==2.6.0 was already too old either way; installing the `torchsim`
+    # extra against the cuda12.4 pin silently drags pip's resolver up to an unpinned,
+    # untested torch==2.14.0+cu13 stack instead of erroring, which is exactly the failure
     # mode this script exists to avoid -- see pipeline/FRICTION_LOG.md). Verified
     # against https://download.pytorch.org/whl/cu126/{torch,torchvision,torchaudio}/
     # on 2026-09-14, cross-checked via each wheel's data-upload-time (torch/torchaudio
@@ -54,6 +57,22 @@ PLATFORM_MAP = {
     # 0.26.0 as the corresponding triplet). cu126 (not a newer cu12x/cu13x index) chosen
     # to match Pathfinder's own `cuda/12.6.3` module.
     "cuda12.6": {
+        "torch": "2.11.0",
+        "torchvision": "0.26.0",
+        "torchaudio": "2.11.0",
+        "index_url": "https://download.pytorch.org/whl/cu126",
+    },
+    # Added 2026-12-15, confirmed via a real build: a NERSC Perlmutter container
+    # build host reported CUDA 12.9 (via `nvcc --version`; no live GPU device is
+    # present at `podman-hpc build` time, so `nvidia-smi` never fires there --
+    # see detect_cuda's own docstring), which isn't a PLATFORM_MAP key, so
+    # install_gpu_torch.py correctly refused to guess rather than silently
+    # resolving an untested stack (see the cuda12.6 entry's own comment above
+    # for why that matters). Mapped to the SAME cu126 wheels, not a new pinned
+    # version -- CUDA's own minor-version driver/toolkit compatibility within
+    # the 12.x series means a cu126-built wheel runs fine against a 12.9
+    # toolkit/driver; this isn't a new, independently-verified wheel set.
+    "cuda12.9": {
         "torch": "2.11.0",
         "torchvision": "0.26.0",
         "torchaudio": "2.11.0",

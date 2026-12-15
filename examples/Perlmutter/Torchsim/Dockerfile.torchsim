@@ -1,0 +1,92 @@
+FROM docker.io/nersc/flux:26.05
+
+# Same NERSC Flux base every other Perlmutter example uses (needed for real
+# Flux chore scheduling -- no alternative base is used anywhere in this
+# project). Unlike every sibling Dockerfile here, this one DOES bake
+# Ensemble-FF-Fit itself into the image and installs it via this repo's own
+# documented 2-step path (install_gpu_torch.py, then `pip install -e
+# ".[...]"`) -- that IS the thing this example exists to test (TODO.md's
+# "Perlmutter: direct pip install... not yet tried end-to-end" entry), so
+# the usual "PYTHONPATH-inject EnsembleFFFit at runtime, never bake it in"
+# convention is deliberately NOT followed here.
+#
+# Confirmed directly (this session, not assumed): this base image already
+# ships torch 2.11+cu128 itself, and MatEnsemble's own requirements.txt
+# ALSO pulls in a torch wheel as a transitive dependency -- so torch is
+# present from two independent sources before install_gpu_torch.py ever
+# runs, same as every other example's own Dockerfile. The `pip uninstall`
+# step below strips both before install_gpu_torch.py runs, so whatever
+# torch survives to the final sanity check is provably the one THAT script
+# chose, not a leftover from either side-effect source.
+
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
+
+ENV PATH=/opt/basic/bin:$PATH
+
+# clone MatEnsemble (same every example)
+WORKDIR /opt
+RUN git clone --depth 1 https://github.com/Q-CAD/MatEnsemble.git matensemble && \
+    cd matensemble && \
+    uv export --format requirements.txt --no-hashes --no-emit-project --output-file requirements.txt && \
+    /opt/basic/bin/python -m pip install -r requirements.txt && \
+    /opt/basic/bin/python -m pip install --no-deps .
+
+# Strip torch entirely -- removes both the base image's own pre-installed
+# copy AND whatever MatEnsemble's requirements.txt just pulled in as a side
+# effect. Nothing after this point reinstalls torch except
+# install_gpu_torch.py itself (next step), and pyproject.toml's mace/
+# torchsim/cuda extras all deliberately exclude torch from their own
+# dependency lists (see pyproject.toml's own comments) -- so the version
+# that survives to the final `RUN python -c "import torch..."` check below
+# is provably install_gpu_torch.py's own pick, not a reversion.
+RUN /opt/basic/bin/python -m pip uninstall -y torch torchvision torchaudio
+
+# Ensemble-FF-Fit itself (the thing being installed, not just a dependency).
+# COPY'd from the build context rather than git-cloned -- the `torchsim`
+# branch this was developed on isn't pushed to origin yet, so a git clone
+# of it would fail; once it is pushed, this can switch to `RUN git clone
+# --depth 1 --branch torchsim https://github.com/Q-CAD/Ensemble-FF-Fit.git
+# ensemble-ff-fit` instead (a real, independent-clone install test, closer
+# to what a fresh user would do) -- kept as a COPY for now so this can be
+# built/iterated on locally without a push. Build from the REPO ROOT, not
+# this example's own directory: `podman-hpc build -f
+# examples/Perlmutter/Torchsim/Dockerfile.torchsim -t matensemble-torchsim:latest .`
+WORKDIR /opt/ensemble-ff-fit
+COPY . .
+
+# Step 1 of this repo's own documented install path. Deliberately NO
+# --platform flag -- auto-detection (nvidia-smi / nvcc --version) is part
+# of what this example is testing. nvidia-smi needs a live GPU device,
+# which a plain `podman-hpc build` step does not have -- if auto-detection
+# fails here for exactly that reason (confirm via the real build log, not
+# assumed), fall back to `--build-arg` plumbing an explicit `--platform
+# cuda12.6` through this RUN line rather than silently hardcoding it, so
+# the failure itself stays a visible, reportable finding (see README.md's
+# own "Container build" section for the real, observed result).
+RUN /opt/basic/bin/python install_gpu_torch.py
+
+# Step 2. mace-torch is deliberately left unpinned here (pyproject.toml's
+# own `mace` extra has no version pin) -- this is the documented install
+# path, unmodified; whatever version actually resolves is a real, reportable
+# finding (README.md's own "Container build" section), not something to
+# paper over with an extra pinned `pip install mace-torch==...` step the
+# way Dockerfile.ace/Dockerfile.mace do for their own (different) reasons.
+RUN /opt/basic/bin/python -m pip install -e ".[mace,torchsim,cuda]"
+
+# Fail the build (not the first chore) if the stack doesn't hold together --
+# same convention every other Dockerfile here uses. Reports the actual
+# resolved versions so the real result is captured in a build log, not
+# just "it imported". Deliberately does NOT assert torch.cuda.is_available()
+# -- confirmed via a real build (2026-12-15): a plain `podman-hpc build` step
+# has no live GPU device at all (--gpu/--privileged are RUNTIME flags only),
+# so that assertion fails on every correct build, not just a broken one.
+# Checking torch.version.cuda is not None instead confirms the CUDA build of
+# torch was actually installed (not a CPU-only wheel) without needing a
+# device; actual GPU availability is a real-allocation-time check (see this
+# example's README "Running it" section), not a build-time one.
+RUN /opt/basic/bin/python -c "\
+import torch, torch_sim, mace, cuequivariance_torch; \
+assert torch.version.cuda is not None, 'torch.version.cuda is None -- CPU-only torch was installed'; \
+print('torch', torch.__version__, torch.version.cuda); \
+print('torch_sim', torch_sim.__version__); \
+print('mace', mace.__version__)"

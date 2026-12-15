@@ -122,8 +122,16 @@ local_env = [
 ]
 # torch itself is intentionally excluded here too, for the same reason as `mace`
 # above -- run install_gpu_torch.py first.
+# `[mace]`, not a bare `torch-sim-atomistic`: confirmed via a real build/run
+# (2026-12-15) that without it, pip never sees torch-sim-atomistic's own
+# `mace-torch>=0.3.16; extra == "mace"` constraint (declared on ITS optional
+# extra, which a bare install doesn't pull in), so it silently resolves
+# against the unrelated, unbounded `mace-torch` pin from this file's own
+# `mace` extra above instead -- which happily landed on 0.3.14, a version
+# that doesn't yet have `mace.calculators.mace_torchsim.MaceTorchSimModel`,
+# which torch_sim.models.mace.MaceModel hard-requires at import time.
 torchsim = [
-    "torch-sim-atomistic",
+    "torch-sim-atomistic[mace]",
 ]
 # NVIDIA's CUDA-accelerated equivariant tensor-product kernels, used by the `mace`
 # extra above (and previously also declared for LAMMPS's ML-IAP path, but that's no
